@@ -118,10 +118,8 @@ class X11Handle(Handle):
 
     @staticmethod
     def _heuristic_offset(geo_height: int) -> int:
-        """按客户区高度与目标分辨率的差值估算内容区偏移"""
+        """按客户区高度与目标分辨率的差值提出候选偏移。"""
         try:
-            from module.config import cfg
-
             target = int(cfg.set_win_size)
         except Exception:
             return 0
@@ -131,67 +129,79 @@ class X11Handle(Handle):
         return 0
 
     def _known_content_offset(self, geo_width: int, geo_height: int) -> int:
-        """读取已探测的内容区偏移；未探测时退回算术启发式（不触发探测）"""
-        cached = self._content_offset_cache.get((geo_width, geo_height))
-        if cached is not None:
-            return cached
-        return self._heuristic_offset(geo_height)
+        """使用和截图相同的、已确认的原点；未知时保留完整客户区。"""
+        return self._content_offset_cache.get((geo_width, geo_height), 0)
+
+    @staticmethod
+    @functools.lru_cache(maxsize=8)
+    def _content_offset_templates(height: int) -> list[tuple[int, int, np.ndarray]]:
+        import cv2
+
+        scale = height / 1440
+        templates = []
+        for name in ("enkephalin_box_assets.png", "drive_assets.png"):
+            gray = cv2.imread(f"assets/images/default/share/home/{name}", cv2.IMREAD_GRAYSCALE)
+            if gray is None:
+                continue
+            # 资源是整屏黑底图，先裁出图标，同时保留图标在画布中的预期位置。
+            x, y, icon_w, icon_h = cv2.boundingRect(gray)
+            size = (round(icon_w * scale), round(icon_h * scale))
+            if min(size) < 2:
+                continue
+            icon = cv2.resize(gray[y : y + icon_h, x : x + icon_w], size, interpolation=cv2.INTER_AREA)
+            templates.append((round(x * scale), round(y * scale), icon))
+        return templates
 
     def _resolve_content_offset(self, geo_width: int, geo_height: int, img) -> int:
         """探测客户区内游戏画布的垂直偏移（结果按窗口尺寸缓存）。
 
         Wine/Proton 的窗口装饰行为不稳定：有的启动会把自绘标题栏画进客户区
         （游戏画布比目标分辨率矮一条），有的直接铺满客户区（游戏 UI 按
-        非 16:9 重排）。对候选偏移做模板匹配打分，取最优；画面上没有可
-        识别的主界面元素时不缓存结论，下一帧重新探测。
+        非 16:9 重排）。只在各候选偏移的预期位置附近验证图标，避免
+        两种裁法因为在同一处找到图标而打平。缺少证据时不裁剪。
         """
         key = (geo_width, geo_height)
         cached = self._content_offset_cache.get(key)
         if cached is not None:
             return cached
-        try:
-            import cv2
+        extra = self._heuristic_offset(geo_height)
+        if not extra:
+            return 0
+        target = int(cfg.set_win_size)
+        if geo_width != target * 16 // 9:
+            return 0
 
-            from module.config import cfg
+        import cv2
 
-            scale = int(cfg.set_win_size) / 1440
-            gray = np.asarray(img.convert("L"))
-        except Exception as e:
-            log.debug(f"内容区偏移探测失败: {e}")
-            return self._heuristic_offset(geo_height)
+        gray = np.asarray(img.convert("L"))
+        templates = self._content_offset_templates(target)
+        margin = max(4, round(target / 180))
 
-        candidates = sorted({0, self._heuristic_offset(geo_height)})
-        scored = []
-        for off in candidates:
-            if off >= geo_height:
-                continue
-            sub = gray[off:, :]
-            score = 0.0
-            for tpl_path in (
-                "assets/images/default/share/home/enkephalin_box_assets.png",
-                "assets/images/default/share/home/drive_assets.png",
-            ):
-                tpl = cv2.imread(tpl_path, cv2.IMREAD_GRAYSCALE)
-                if tpl is None:
-                    continue
-                t = cv2.resize(tpl, None, fx=scale, fy=scale)
-                if t.shape[0] >= sub.shape[0] or t.shape[1] >= sub.shape[1]:
-                    continue
-                res = cv2.matchTemplate(sub, t, cv2.TM_CCOEFF_NORMED)
-                _, mx, _, _ = cv2.minMaxLoc(res)
-                score = max(score, mx)
-            scored.append((score, off))
-        best_score, best_off = max(scored, default=(0.0, 0))
-        if best_score > 0.6:
+        def score(offset: int) -> float:
+            best = 0.0
+            for x, y, icon in templates:
+                y += offset
+                h, w = icon.shape
+                area = gray[max(0, y - margin) : y + h + margin, max(0, x - margin) : x + w + margin]
+                if area.shape[0] >= h and area.shape[1] >= w:
+                    match = cv2.matchTemplate(area, icon, cv2.TM_CCOEFF_NORMED)
+                    best = max(best, float(cv2.minMaxLoc(match)[1]))
+            return best
+
+        normal, inset = score(0), score(extra)
+        best_score = max(normal, inset)
+        if best_score > 0.6 and abs(normal - inset) > 0.05:
+            best_off = extra if inset > normal else 0
             self._content_offset_cache[key] = best_off
             log.debug(f"内容区偏移探测: {geo_width}x{geo_height} -> {best_off} (相似度 {best_score:.2f})")
             return best_off
-        return self._heuristic_offset(geo_height)
+        return 0
 
     # ------------------------------------------------------------------ 查找
     @_serialized
     def init_handle(self, title: str = "LimbusCompany", class_name: str = "UnityWndClass") -> int:
         """获取窗口句柄。Linux 下只接受精确的游戏标题或明确的游戏类名。"""
+        previous = self._hwnd
         self._hwnd = 0
         self._enum_windows_list.clear()
         try:
@@ -216,6 +226,8 @@ class X11Handle(Handle):
                     self._hwnd = info["wid"]
                     break
 
+        if self._hwnd != previous:
+            self._content_offset_cache.clear()
         if self._hwnd:
             info = next((c for c in candidates if c["wid"] == self._hwnd), None)
             log.debug(
@@ -757,6 +769,27 @@ class X11Handle(Handle):
         except Exception as error:
             log.error(f"重置窗口失败: {error}")
 
+    @_serialized
+    def _is_fullscreen(self) -> bool:
+        if not self.hwnd:
+            return False
+        try:
+            state = self._get_atom_value(self._window_obj(), "_NET_WM_STATE")
+            fullscreen = self._dpy.intern_atom("_NET_WM_STATE_FULLSCREEN", True)
+            return state is not None and fullscreen in state
+        except (XError, RuntimeError):
+            return False
+
+    @_serialized
+    def _is_windowed_at_size(self, width: int, height: int) -> bool:
+        if not self.hwnd:
+            return False
+        try:
+            geo = self._window_obj().get_geometry()
+            return (geo.width, geo.height) == (width, height) and not self._is_fullscreen()
+        except (XError, RuntimeError):
+            return False
+
     def configure_window(self) -> None:
         """Linux：把游戏画布（游戏实际渲染区域）调整到目标分辨率。
 
@@ -772,35 +805,36 @@ class X11Handle(Handle):
             return
         self.set_topmost(True)
 
-        # 全屏下窗口尺寸请求无效，先模拟 Alt+Enter 切回窗口模式
-        try:
-            if (
-                self.width() >= self.monitor_size()[0]
-                and self.height() >= self.monitor_size()[1]
-            ):
-                self.switchFullScreenMode()
-                time.sleep(1)
-        except Exception as e:
-            log.debug(f"全屏检测失败: {e}")
-
         target_h = int(cfg.set_win_size)
-        target_w = int(target_h * 16 / 9)
-        content_offset_cache = getattr(self, "_content_offset_cache", None)
-        for client_h in (target_h + 50, target_h, target_h + 80, target_h + 30):
+        target_w = target_h * 16 // 9
+        # 铺满显示器的普通窗口不一定是全屏；仅对标记为全屏的窗口发送 Alt+Enter。
+        if self._is_fullscreen():
+            self.switchFullScreenMode()
+            time.sleep(1)
+
+        if self._is_windowed_at_size(target_w, target_h):
+            return
+        self.set_window_size(target_w, target_h)
+        time.sleep(1.2)
+        if self._is_windowed_at_size(target_w, target_h):
+            return
+
+        for client_h in (target_h + 50, target_h + 80, target_h + 30):
             self.set_window_size(target_w, client_h)
             time.sleep(1.2)
-            img = self.capture_window_image()
-            if img is None or content_offset_cache is None:
+            if self.capture_window_image() is None:
                 continue
-            offset = content_offset_cache.get((target_w, client_h))
+            offset = self._content_offset_cache.get((target_w, client_h))
             if offset is not None and client_h - offset == target_h:
                 log.info(
                     f"游戏画布已对齐目标分辨率: 客户区 {target_w}x{client_h}，内容区偏移 {offset}"
                 )
                 break
         else:
+            # 探测尺寸不能留到任务阶段，否则截图和点击的目标尺寸不一致。
+            self.set_window_size(target_w, target_h)
             log.warning(
                 f"未能把游戏画布对齐到 {target_w}x{target_h}（Wine 标题栏宽度不定），"
-                "将继续执行任务；若识别异常，请把游戏窗口手动调整为窗口模式后重试"
+                "已重新请求目标尺寸；若识别异常，请把游戏窗口手动调整为窗口模式后重试"
             )
         time.sleep(0.3)
