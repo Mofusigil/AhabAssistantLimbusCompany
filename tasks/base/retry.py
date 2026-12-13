@@ -5,9 +5,10 @@ import psutil
 
 from module.automation import auto
 from module.config import cfg
-from module.game_and_screen import screen
+from module.game_and_screen import game_process, screen
 from module.logger import log
-from module.platform_compat import IS_WINDOWS, kill_pid
+from module.my_error.my_error import withOutGameWinError
+from module.platform_compat import IS_LINUX, IS_WINDOWS, kill_pid
 from utils.utils import check_game_running
 
 _last_title_screen_tap_time = 0.0
@@ -92,7 +93,11 @@ def kill_game():
             return
         connection_device.close_current_app()
         return
-    # 通过窗口句柄/进程名关闭游戏进程（Windows 与 Linux 通用逻辑）
+    if IS_LINUX:
+        if not game_process.stop_linux_game():
+            raise withOutGameWinError("无法确认 Linux 游戏进程已退出，请在 Steam 中停止游戏后重试")
+        return
+    # 其他平台仍优先通过窗口句柄查找进程。
     pid = getattr(screen.handle, "pid", 0)
     if pid:
         kill_pid(pid)
