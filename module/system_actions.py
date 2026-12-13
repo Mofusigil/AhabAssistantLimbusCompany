@@ -204,6 +204,12 @@ def _action_exit_game() -> None:
         return
 
     try:
+        if IS_LINUX:
+            if game_process.stop_linux_game():
+                log.info("已执行：退出 Steam 游戏")
+            else:
+                log.warning("退出 Steam 游戏失败：无法确认游戏进程已退出")
+            return
         # 优先按窗口反查进程，失败时按进程名兜底
         pid = getattr(screen.handle, "pid", 0)
         if pid and kill_pid(pid):

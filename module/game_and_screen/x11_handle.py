@@ -18,6 +18,7 @@ from module.config import cfg
 from module.game_and_screen.screen import Handle
 from module.logger import log
 from module.platform_compat import is_wayland_session
+from module.proton_game import PROTON_START_TIMEOUT
 
 # WM_STATE 状态码
 NormalState = 1
@@ -717,28 +718,30 @@ class X11Handle(Handle):
 
 
     def init_game_handle(self, title: str, game) -> bool:
-        """等待 Steam/Proton 的进程及窗口，避免冷启动期间重复拉起游戏。"""
+        """等待实际窗口；超时后确认游戏已退出，再尝试一次。"""
         try:
-            self.init_handle(title)
-            if self.hwnd == 0:
-                if not game.check_game_alive():
-                    log.info(f"未能获取到游戏窗口: {title},尝试启动游戏")
-                    game.start_game()
-                    for _ in range(12):
-                        if game.check_game_alive():
-                            break
-                        time.sleep(5)
-                for _ in range(12):
-                    time.sleep(5)
-                    self.init_handle(title)
-                    if self.hwnd:
+            if self.init_handle(title):
+                return True
+            for attempt in range(2):
+                if not game.start_game():
+                    return False
+                deadline = time.monotonic() + PROTON_START_TIMEOUT
+                while True:
+                    if self.init_handle(title):
+                        return True
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         break
-            if not self.hwnd:
-                log.error(f"未能获取到游戏窗口: {title}")
-            return bool(self.hwnd)
+                    time.sleep(min(1, remaining))
+                if attempt == 0:
+                    log.warning(f"等待游戏窗口超过 {PROTON_START_TIMEOUT} 秒，尝试重启一次: {title}")
+                    if not game.stop_linux_game():
+                        log.error("无法确认游戏已退出，取消重启")
+                        return False
+            log.error(f"重试后仍未找到游戏窗口: {title}")
         except Exception as error:
             log.error(f"未能获取到游戏窗口: {error}")
-            return False
+        return False
 
     def set_client_size(self, width: int, height: int) -> None:
         window = self.rect()
