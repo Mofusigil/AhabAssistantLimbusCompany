@@ -313,7 +313,7 @@ class Automation(metaclass=SingletonMeta):
             action: 鼠标操作类型，默认为"click"
             move_back: 是否在操作后将鼠标移动回原位置，默认为False
         Returns:
-           bool (True) : 总是返回True表示操作执行完毕
+           bool: 输入处理器明确拒绝点击时返回 False
         """
         if find_type == "image_with_multiple_targets" and len(coordinates) > 0:
             for c in coordinates:
@@ -352,7 +352,8 @@ class Automation(metaclass=SingletonMeta):
         # 根据操作类型执行相应的鼠标操作
         if action in action_map:
             if action == "click":
-                self.mouse_click(x, y, times=times)
+                if self.mouse_click(x, y, times=times) is False:
+                    return False
             elif action == "drag":
                 self.mouse_drag(x, y, drag_time=drag_time, dx=dx, dy=dy)
             elif action == "drag_down":

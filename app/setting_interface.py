@@ -39,6 +39,7 @@ from app.language_manager import SUPPORTED_LANG_NAME, LanguageManager
 from app.theme_pack_setting_interface import ThemePackSettingDialog
 from app.widget.setting_nav import SettingNav
 from module.config import cfg, theme_list
+from module.platform_compat import IS_LINUX, X11_BACKGROUND_INPUT
 from module.update.check_update import check_update
 from utils.adb_endpoint import normalize_adb_host
 from utils.schedule_helper import ScheduleHelper
@@ -705,7 +706,15 @@ class SettingInterface(QWidget):
 
     def __onWinInputTypeChanged(self):
         input_type = cfg.get_value("win_input_type")
-        if input_type == "background":
+        if IS_LINUX and input_type not in win_input_type_options.values():
+            input_type = "foreground"  # 旧版 Linux 忽略 Windows 输入选项，继续使用前台。
+        if input_type == X11_BACKGROUND_INPUT:
+            content = QT_TRANSLATE_NOOP(
+                "ComboBoxSettingCard",
+                "允许其他窗口遮挡游戏。需要 X11 与 XComposite，游戏请保持窗口模式且不要最小化。",
+            )
+            cfg.set_value("background_click", True)
+        elif input_type == "background":
             content = QT_TRANSLATE_NOOP(
                 "ComboBoxSettingCard",
                 "后台模式，游戏可以在后台运行，但是<font color=red>游戏不能处于最小化状态!!</font>",

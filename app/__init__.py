@@ -4,6 +4,7 @@ from PySide6.QtCore import QT_TRANSLATE_NOOP
 
 from app.mediator import Mediator
 from module.config import cfg
+from module.platform_compat import IS_LINUX, X11_BACKGROUND_INPUT, is_wayland_session
 
 mediator = Mediator()
 
@@ -236,6 +237,12 @@ win_input_type_options = {
     QT_TRANSLATE_NOOP("ComboBoxSettingCard", "后台模式 (默认) (pywin32)"): "background",
     QT_TRANSLATE_NOOP("ComboBoxSettingCard", "后台增强 (pywin32+set_window_pos)"): "window_move",
 }
+if IS_LINUX:
+    win_input_type_options = {
+        QT_TRANSLATE_NOOP("ComboBoxSettingCard", "前台模式 (Linux)"): "foreground",
+    }
+    if not is_wayland_session():
+        win_input_type_options[QT_TRANSLATE_NOOP("ComboBoxSettingCard", "后台模式 (X11，实验)")] = X11_BACKGROUND_INPUT
 
 
 class AnnouncementStatus(Enum):
