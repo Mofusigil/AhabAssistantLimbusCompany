@@ -10,14 +10,16 @@ import time
 
 import numpy as np
 from Xlib import XK, X, display
-from Xlib.error import ConnectionClosedError, XError
+from Xlib.error import CatchError, ConnectionClosedError, XError
 from Xlib.ext import randr, xtest
 from Xlib.protocol import event as xevent
 
 from module.config import cfg
 from module.game_and_screen.screen import Handle
 from module.logger import log
-from module.platform_compat import is_wayland_session
+from module.platform_compat import is_wayland_session, uses_x11_background_input
+
+from .x11_composite import X11CompositeCapture
 
 # WM_STATE 状态码
 NormalState = 1
@@ -85,6 +87,7 @@ class X11Handle(Handle):
         self._transparent = False
         self._shm_buffer = None
         self._shm_unavailable = False
+        self._composite_capture = None
         self._disp: display.Display | None = None
         try:
             self._disp = display.Display()
@@ -225,6 +228,8 @@ class X11Handle(Handle):
         else:
             log.error("未能获取到游戏窗口", stacklevel=3)
             log.debug(f"枚举窗口列表: {self._enum_windows_list}", stacklevel=3)
+        if self._composite_capture is not None:
+            self._composite_capture.release_other_than(self._hwnd)
         return self._hwnd
 
     @staticmethod
@@ -370,6 +375,49 @@ class X11Handle(Handle):
             return value and int(value[0]) == self._hwnd
         except Exception:
             return False
+
+    @_serialized
+    def send_window_input(self, events, x: int, y: int, *, keysym: int = 0) -> bool:
+        """Send core X events to the game XID, without moving the desktop pointer or focus."""
+        try:
+            window = self._window_obj() if self.hwnd else None
+            if window is None or window.get_attributes().map_state != X.IsViewable:
+                return False
+            left, top, right, bottom = self.rect(client=True)
+            if not (left <= x < right and top <= y < bottom):
+                return False
+            raw_x, raw_y = self._root_position(window)
+            if keysym:
+                keycode = self._dpy.keysym_to_keycode(keysym)
+                if not keycode:
+                    return False
+                level = 0 if self._dpy.keycode_to_keysym(keycode, 0) == keysym else 1
+                if self._dpy.keycode_to_keysym(keycode, level) != keysym:
+                    return False
+                events = (
+                    (xevent.KeyPress, X.KeyPressMask, keycode, X.ShiftMask if level else 0),
+                    (xevent.KeyRelease, X.KeyReleaseMask, keycode, X.ShiftMask if level else 0),
+                )
+            error = CatchError()
+            for event_type, mask, detail, state in events:
+                window.send_event(
+                    event_type(
+                        time=X.CurrentTime, root=self._root, window=window, child=X.NONE,
+                        root_x=x, root_y=y, event_x=x - raw_x, event_y=y - raw_y,
+                        detail=detail, state=state, same_screen=1,
+                    ),
+                    event_mask=mask,
+                    onerror=error,
+                )
+            self._dpy.sync()
+            return error.get_error() is None
+        except Exception as error:
+            log.debug(f"X11 后台输入未发送: {error}")
+            return False
+
+    @_serialized
+    def supports_offscreen_capture(self) -> bool:
+        return bool(self._dpy.has_extension("Composite"))
 
     # ------------------------------------------------------------------ 几何
     def _frame_extents(self, win) -> tuple[int, int, int, int]:
@@ -687,9 +735,29 @@ class X11Handle(Handle):
                     log.debug(f"MIT-SHM 读取窗口失败，尝试 GetImage: {e}")
         return win.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF).data
 
+    def _decode_image(self, drawable, geo):
+        from PIL import Image
+
+        mode = "BGRX" if geo.depth in (24, 32) else "BGR;16"
+        pixels = self._window_pixels(drawable, geo.width, geo.height)
+        stride = len(pixels) // geo.height
+        return Image.frombytes("RGB", (geo.width, geo.height), pixels, "raw", mode, stride)
+
+    def _capture_composite_client(self, win, geo):
+        if self._composite_capture is None:
+            self._composite_capture = X11CompositeCapture(self._dpy)
+        with self._composite_capture.drawable(win) as pixmap:
+            backing = pixmap.get_geometry()
+            border = geo.border_width
+            if (backing.width, backing.height) != (geo.width + 2 * border, geo.height + 2 * border):
+                log.debug("XComposite 截图期间窗口尺寸已变化，等待下一帧")
+                return None
+            image = self._decode_image(pixmap, backing)
+            return image.crop((border, border, border + geo.width, border + geo.height)) if border else image
+
     @_serialized
-    def capture_window_image(self):
-        """直接从 X 服务器读取窗口内容（对被遮挡的窗口通常也有效）。
+    def capture_window_image(self, *, offscreen: bool = False):
+        """读取游戏客户区；后台模式仅使用与桌面堆叠无关的离屏画面。
 
         Returns:
             PIL.Image 或 None
@@ -697,17 +765,19 @@ class X11Handle(Handle):
         if self.hwnd == 0:
             return None
         try:
-            from PIL import Image
-
             win = self._window_obj()
             geo = win.get_geometry()
             if geo.depth not in (24, 32, 16):
                 log.debug(f"不支持的窗口颜色深度: {geo.depth}")
                 return None
-            mode = "BGRX" if geo.depth in (24, 32) else "BGR;16"
-            pixels = self._window_pixels(win, geo.width, geo.height)
-            stride = len(pixels) // geo.height
-            full = Image.frombytes("RGB", (geo.width, geo.height), pixels, "raw", mode, stride)
+            if offscreen:
+                full = self._capture_composite_client(win, geo)
+            else:
+                if self._composite_capture is not None:
+                    self._composite_capture.release_other_than(0)
+                full = self._decode_image(win, geo)
+            if full is None:
+                return None
             # 跳过 Wine 自绘标题栏，保证截图与 1080p 模板对齐
             offset = self._resolve_content_offset(geo.width, geo.height, full)
             return full.crop((0, offset, geo.width, geo.height))
@@ -765,16 +835,21 @@ class X11Handle(Handle):
         模板全部无法对齐。因此按候选客户区高度依次调整窗口，并用内容探测
         （模板匹配）确认画布恰为目标分辨率。
         """
-        if self.isMinimized or not self.isActive:
-            self.restore(activate=True)
-        self.setForeground()
+        background = uses_x11_background_input(cfg.win_input_type)
+        if self.isMinimized or (not background and not self.isActive):
+            self.restore(activate=not background)
+        if background:
+            self.set_topmost(False)
+        else:
+            self.setForeground()
         if not cfg.set_windows:
             return
-        self.set_topmost(True)
+        if not background:
+            self.set_topmost(True)
 
         # 全屏下窗口尺寸请求无效，先模拟 Alt+Enter 切回窗口模式
         try:
-            if (
+            if not background and (
                 self.width() >= self.monitor_size()[0]
                 and self.height() >= self.monitor_size()[1]
             ):
@@ -789,7 +864,7 @@ class X11Handle(Handle):
         for client_h in (target_h + 50, target_h, target_h + 80, target_h + 30):
             self.set_window_size(target_w, client_h)
             time.sleep(1.2)
-            img = self.capture_window_image()
+            img = self.capture_window_image(offscreen=background)
             if img is None or content_offset_cache is None:
                 continue
             offset = content_offset_cache.get((target_w, client_h))

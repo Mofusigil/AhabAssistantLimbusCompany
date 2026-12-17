@@ -5,7 +5,7 @@ from PIL import Image
 from module.config import cfg
 from module.logger import log
 from module.my_error.my_error import userStopError, withOutGameWinError
-from module.platform_compat import IS_WINDOWS, is_wayland_session
+from module.platform_compat import IS_WINDOWS, is_wayland_session, uses_x11_background_input
 
 if IS_WINDOWS:
     from ctypes import windll
@@ -56,7 +56,8 @@ class ScreenShot:
                     return None
         else:
             # 将窗口移动到屏幕可见区域，确保获取到完整的内容
-            screen.handle.bring_window_into_view(not cfg.background_click)
+            if not uses_x11_background_input(cfg.win_input_type):
+                screen.handle.bring_window_into_view(not cfg.background_click)
 
         if IS_WINDOWS and cfg.background_click:
             try:
@@ -77,8 +78,7 @@ class ScreenShot:
                     log.debug(msg)
                     return None
         else:
-            # Linux/X11：优先直接读取游戏窗口内容（窗口被遮挡时通常仍有效），
-            # 失败后回退到全屏捕获再裁剪。
+            # Linux/X11：后台读取离屏窗口内容，禁止回退到桌面裁剪。
             if not ScreenShot._linux_window_is_ready():
                 return None
             try:
@@ -94,6 +94,9 @@ class ScreenShot:
                 if is_wayland_session():
                     # XWayland 根窗口不能代表 Wayland 桌面，禁止使用该回退画面。
                     log.debug(f"XWayland 游戏窗口截图失败，请保持游戏窗口可见: {e}")
+                    return None
+                if uses_x11_background_input(cfg.win_input_type) or not screen.handle.isActive:
+                    log.debug("后台窗口截图失败，跳过可能包含遮挡层的桌面截图")
                     return None
                 log.debug(f"X11窗口截图失败，尝试全屏捕获，错误信息：{e}")
             try:
@@ -141,8 +144,8 @@ class ScreenShot:
 
     @staticmethod
     def take_screenshot_x11(gray: bool = True) -> Image.Image:
-        """直接从 X 服务器读取游戏窗口内容"""
-        image = screen.handle.capture_window_image()
+        """按输入模式读取窗口内容，保证截图和输入有一致的遮挡语义。"""
+        image = screen.handle.capture_window_image(offscreen=uses_x11_background_input(cfg.win_input_type))
         if image is None:
             raise RuntimeError("窗口图像读取失败")
         if gray:

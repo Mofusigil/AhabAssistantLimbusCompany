@@ -1,4 +1,4 @@
-"""Linux 前台输入，复用上游的交互门和列表滚动手势。"""
+"""Linux 输入适配器，复用上游的交互门和列表滚动手势。"""
 
 import os
 import random
@@ -9,7 +9,7 @@ import pyperclip
 
 from module.config import cfg
 from module.logger import log
-from module.platform_compat import is_wayland_session
+from module.platform_compat import is_wayland_session, uses_x11_background_input
 from utils.singletonmeta import SingletonMeta
 
 from ...game_and_screen import screen
@@ -25,7 +25,7 @@ else:
 
 
 class LinuxInput(AbstractInput, metaclass=SingletonMeta):
-    """Linux 仅支持前台操作。backend 提供鼠标、键盘的同一坐标空间。"""
+    """backend 为前台或后台输入提供统一的坐标和手势接口。"""
 
     @property
     def backend(self):
@@ -33,6 +33,10 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
             from .wayland_backend import portal_backend
 
             return portal_backend
+        if uses_x11_background_input(cfg.win_input_type):
+            from .x11_message_input import x11_message_input
+
+            return x11_message_input
         if pyautogui is None:
             raise RuntimeError("Linux 前台输入需要 X11 会话和 DISPLAY")
         return pyautogui
@@ -41,6 +45,9 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         if is_wayland_session():
             self.backend.prepare(screen.handle.input_monitors())
             screen.handle.setForeground()
+        elif uses_x11_background_input(cfg.win_input_type):
+            if not screen.handle.supports_offscreen_capture():
+                raise RuntimeError("X11 后台模式需要 XComposite；当前 X 服务器不支持")
         else:
             self.backend
 
@@ -84,7 +91,8 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         log.debug(f"点击位置:({x},{y})", stacklevel=2)
         x, y = self.pos_offset(x, y)
         for _ in range(times):
-            self.backend.click(x, y)
+            if self.backend.click(x, y) is False:
+                return False
         if previous is not None:
             self.mouse_move(previous)
         self.wait_pause()
@@ -96,11 +104,14 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
             return
         previous = self.get_mouse_position() if move_back else None
         backend = self.backend
-        backend.moveTo(*plan[0][0])
+        if backend.moveTo(*plan[0][0]) is False:
+            return
         try:
-            backend.mouseDown()
+            if backend.mouseDown() is False:
+                return
             for point, duration in plan[1:]:
-                backend.moveTo(*point, duration=duration)
+                if backend.moveTo(*point, duration=duration) is False:
+                    return
             if settle_duration:
                 time.sleep(settle_duration)
         finally:
@@ -130,8 +141,7 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
     def mouse_scroll(self, direction: int = -3) -> bool:
         if not self._window_is_ready():
             return False
-        self.backend.scroll(direction)
-        return True
+        return self.backend.scroll(direction) is not False
 
     def mouse_click_blank(self, coordinate=(1, 1), times=1, move_back=False) -> bool:
         x = coordinate[0] + random.randint(0, 10)
@@ -163,6 +173,9 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
             log.warning("未提供要粘贴的文本")
             return
         if not self._window_is_ready():
+            return
+        if uses_x11_background_input(cfg.win_input_type):
+            self.backend.typewrite(text)
             return
         try:
             pyperclip.copy(text)

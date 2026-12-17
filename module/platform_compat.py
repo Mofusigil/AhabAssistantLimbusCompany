@@ -13,12 +13,17 @@ IS_WINDOWS = os.name == "nt"
 """是否为 Windows 平台（pywin32 / UAC / Toast 等能力可用）"""
 
 IS_LINUX = sys.platform.startswith("linux")
+X11_BACKGROUND_INPUT = "x11_background"
 
 
 def is_wayland_session() -> bool:
     """识别 Wayland 桌面；DISPLAY 同时存在只说明提供了 XWayland。"""
     session_type = os.environ.get("XDG_SESSION_TYPE", "").casefold()
     return IS_LINUX and (session_type == "wayland" or (session_type != "x11" and bool(os.environ.get("WAYLAND_DISPLAY"))))
+
+
+def uses_x11_background_input(input_type: str) -> bool:
+    return IS_LINUX and not is_wayland_session() and input_type == X11_BACKGROUND_INPUT
 
 
 def _external_process_environment() -> dict[str, str]:
