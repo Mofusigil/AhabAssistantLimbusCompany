@@ -21,6 +21,16 @@ def is_wayland_session() -> bool:
     return IS_LINUX and (session_type == "wayland" or (session_type != "x11" and bool(os.environ.get("WAYLAND_DISPLAY"))))
 
 
+def ensure_x11_auth_fallback() -> None:
+    """存在 DISPLAY 但缺少 XAUTHORITY 与 ~/.Xauthority 时兜底设为 /dev/null，避免 Xlib 抛出 XauthError。"""
+    if not IS_LINUX or not os.environ.get("DISPLAY"):
+        return
+    if os.environ.get("XAUTHORITY"):
+        return
+    if not os.path.exists(os.path.expanduser("~/.Xauthority")):
+        os.environ["XAUTHORITY"] = os.devnull
+
+
 def _external_process_environment() -> dict[str, str]:
     """为系统外部程序恢复宿主环境，避免继承 PyInstaller 的动态库路径。"""
     env = os.environ.copy()

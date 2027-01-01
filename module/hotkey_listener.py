@@ -3,10 +3,13 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from module.logger import log
+from module.platform_compat import ensure_x11_auth_fallback
+
+ensure_x11_auth_fallback()
 
 try:
     from pynput import keyboard
-except ImportError:
+except Exception:
     keyboard = None
 
 

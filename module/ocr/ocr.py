@@ -1,4 +1,5 @@
 import logging
+import os
 
 import cv2
 import numpy as np
@@ -15,6 +16,7 @@ class OCR(metaclass=SingletonMeta):
         self.logger = logger
         self.engine = RapidOCR(
             params={
+                "Global.font_path": os.path.abspath(os.path.join("assets", "app", "fonts", "ChineseFont.ttf")),
                 "Det.engine_type": EngineType.ONNXRUNTIME,
                 "Det.lang_type": LangDet.CH,
                 "Det.model_type": ModelType.MOBILE,
@@ -24,7 +26,7 @@ class OCR(metaclass=SingletonMeta):
                 "Rec.model_type": ModelType.MOBILE,
                 "Rec.ocr_version": OCRVersion.PPOCRV4,
             },
-            config_path=r"assets\config\default_rapidocr.yaml",
+            config_path=os.path.join("assets", "config", "default_rapidocr.yaml"),
         )
 
     def run(self, image: Image.Image | np.ndarray | str) -> RapidOCROutput:

@@ -153,6 +153,7 @@ class X11Handle(Handle):
             import cv2
 
             from module.config import cfg
+            from utils.image_utils import ImageUtils
 
             scale = int(cfg.set_win_size) / 1440
             gray = np.asarray(img.convert("L"))
@@ -174,8 +175,13 @@ class X11Handle(Handle):
                 tpl = cv2.imread(tpl_path, cv2.IMREAD_GRAYSCALE)
                 if tpl is None:
                     continue
+                try:
+                    x1, y1, x2, y2 = ImageUtils.get_bbox(tpl)
+                    tpl = tpl[y1:y2, x1:x2]
+                except Exception:
+                    continue
                 t = cv2.resize(tpl, None, fx=scale, fy=scale)
-                if t.shape[0] >= sub.shape[0] or t.shape[1] >= sub.shape[1]:
+                if t.shape[0] == 0 or t.shape[1] == 0 or t.shape[0] >= sub.shape[0] or t.shape[1] >= sub.shape[1]:
                     continue
                 res = cv2.matchTemplate(sub, t, cv2.TM_CCOEFF_NORMED)
                 _, mx, _, _ = cv2.minMaxLoc(res)
@@ -786,7 +792,7 @@ class X11Handle(Handle):
         target_h = int(cfg.set_win_size)
         target_w = int(target_h * 16 / 9)
         content_offset_cache = getattr(self, "_content_offset_cache", None)
-        for client_h in (target_h + 50, target_h, target_h + 80, target_h + 30):
+        for client_h in (target_h, target_h + 50, target_h + 80, target_h + 30):
             self.set_window_size(target_w, client_h)
             time.sleep(1.2)
             img = self.capture_window_image()
@@ -799,8 +805,9 @@ class X11Handle(Handle):
                 )
                 break
         else:
+            self.set_window_size(target_w, target_h)
             log.warning(
                 f"未能把游戏画布对齐到 {target_w}x{target_h}（Wine 标题栏宽度不定），"
-                "将继续执行任务；若识别异常，请把游戏窗口手动调整为窗口模式后重试"
+                "已恢复标准窗口尺寸并继续执行任务；若识别异常，请把游戏窗口手动调整为窗口模式后重试"
             )
         time.sleep(0.3)

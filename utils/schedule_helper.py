@@ -74,13 +74,22 @@ class ScheduleHelper:
 
 
 def _app_command_args(cmd_line: str) -> list[str]:
-    """构造启动命令：冻结可执行文件直接带参数；源码运行时补上 main.py"""
+    """构造启动命令：AppImage 指向镜像路径；冻结可执行文件直接带参数；源码运行时补上 main.py"""
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        return [appimage, *shlex.split(cmd_line)]
     if getattr(sys, "frozen", False):
         return [sys.executable, *shlex.split(cmd_line)]
     return [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py"), *shlex.split(cmd_line)]
 
 
 def _app_working_dir() -> str:
+    data_dir = os.environ.get("AALC_DATA_DIR")
+    if data_dir:
+        return os.path.abspath(data_dir)
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        return os.path.dirname(os.path.abspath(appimage))
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

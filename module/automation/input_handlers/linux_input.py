@@ -9,17 +9,22 @@ import pyperclip
 
 from module.config import cfg
 from module.logger import log
-from module.platform_compat import is_wayland_session
+from module.platform_compat import ensure_x11_auth_fallback, is_wayland_session
 from utils.singletonmeta import SingletonMeta
 
 from ...game_and_screen import screen
 from . import AbstractInput
 from .scroll_swipe import build_windows_scroll_swipe_plan
 
-if os.environ.get("DISPLAY"):
-    import pyautogui
+ensure_x11_auth_fallback()
 
-    pyautogui.FAILSAFE = False
+if os.environ.get("DISPLAY"):
+    try:
+        import pyautogui
+
+        pyautogui.FAILSAFE = False
+    except Exception:
+        pyautogui = None
 else:
     pyautogui = None
 
@@ -90,16 +95,52 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         self.wait_pause()
         return True
 
+    @staticmethod
+    def _drag_bounds() -> tuple[int, int, int, int] | None:
+        """计算拖动的合法屏幕坐标边界（窗口客户区与所在显示器的交集，右/下边界闭区间）。"""
+        try:
+            left, top, right, bottom = screen.handle.rect(True)
+        except Exception:
+            return None
+        if right <= left or bottom <= top:
+            return None
+        try:
+            monitor_info = getattr(screen.handle, "monitor_info", None)
+            if isinstance(monitor_info, dict):
+                mon = monitor_info.get("Monitor")
+                if mon and len(mon) == 4 and mon[2] > mon[0] and mon[3] > mon[1]:
+                    inter_left = max(left, int(mon[0]))
+                    inter_top = max(top, int(mon[1]))
+                    inter_right = min(right, int(mon[2]))
+                    inter_bottom = min(bottom, int(mon[3]))
+                    if inter_right > inter_left and inter_bottom > inter_top:
+                        left, top, right, bottom = inter_left, inter_top, inter_right, inter_bottom
+        except Exception:
+            pass
+        return (int(left), int(top), int(right) - 1, int(bottom) - 1)
+
+    @classmethod
+    def _clamp_drag_point(cls, point: tuple[int, int], bounds: tuple[int, int, int, int] | None) -> tuple[int, int]:
+        if bounds is None:
+            return int(point[0]), int(point[1])
+        min_x, min_y, max_x, max_y = bounds
+        return (
+            max(min_x, min(max_x, int(point[0]))),
+            max(min_y, min(max_y, int(point[1]))),
+        )
+
     def _drag_path(self, plan, settle_duration=0, move_back=True) -> None:
         """移到起点后再按下；途中失败也释放已按下的按钮。"""
         if not self._window_is_ready() or not plan:
             return
+        bounds = self._drag_bounds()
+        clamped_plan = [(self._clamp_drag_point(point, bounds), duration) for point, duration in plan]
         previous = self.get_mouse_position() if move_back else None
         backend = self.backend
-        backend.moveTo(*plan[0][0])
+        backend.moveTo(*clamped_plan[0][0])
         try:
             backend.mouseDown()
-            for point, duration in plan[1:]:
+            for point, duration in clamped_plan[1:]:
                 backend.moveTo(*point, duration=duration)
             if settle_duration:
                 time.sleep(settle_duration)
