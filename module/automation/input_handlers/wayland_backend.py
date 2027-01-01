@@ -34,7 +34,9 @@ class PortalBackend:
                 time.sleep(duration / steps)
 
     def mouseDown(self):
+        time.sleep(0.03)
         portal_input.button(True)
+        time.sleep(0.03)
 
     def mouseUp(self):
         time.sleep(0.02)

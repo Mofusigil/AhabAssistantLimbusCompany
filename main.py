@@ -3,7 +3,7 @@ import socket
 import sys
 import threading
 
-from module.platform_compat import IS_WINDOWS
+from module.platform_compat import IS_WINDOWS, ensure_x11_auth_fallback
 
 # 尽早清除 SSLKEYLOGFILE，避免 OpenSSL 在建立 HTTPS 连接时因跨 CRT 边界崩溃。
 # 该变量通常由调试代理（如 Fiddler/Charles/Wireshark）设置，Python 内嵌的 OpenSSL
@@ -11,10 +11,17 @@ from module.platform_compat import IS_WINDOWS
 # 此处仅清除当前进程的环境变量，不影响系统设置和其他进程。
 _ORIG_SSLKEYLOGFILE = os.environ.pop("SSLKEYLOGFILE", None)
 
-# 将当前工作目录设置为程序所在的目录，确保无论从哪里执行，其工作目录都正确设置为程序本身的位置，避免路径错误。
-os.chdir(
-    os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
-)
+ensure_x11_auth_fallback()
+
+# 将当前工作目录设置为数据目录（AppImage 模式下由 AALC_DATA_DIR 指定）或程序所在目录，避免路径错误。
+_data_dir = os.environ.get("AALC_DATA_DIR")
+if _data_dir:
+    os.makedirs(_data_dir, exist_ok=True)
+    os.chdir(_data_dir)
+else:
+    os.chdir(
+        os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+    )
 
 
 if IS_WINDOWS:
