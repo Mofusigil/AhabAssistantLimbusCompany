@@ -7,9 +7,11 @@
 import functools
 import threading
 import time
+from pathlib import PureWindowsPath
 
 import numpy as np
-from Xlib import XK, X, display
+import psutil
+from Xlib import XK, X, Xatom, display
 from Xlib.error import ConnectionClosedError, XError
 from Xlib.ext import randr, xtest
 from Xlib.protocol import event as xevent
@@ -82,6 +84,8 @@ class X11Handle(Handle):
     def __init__(self):
         super().__init__()
         self._hwnd: int = 0
+        self._binding: tuple[int, int, float] | None = None
+        self._title = "LimbusCompany"
         self._transparent = False
         self._shm_buffer = None
         self._shm_unavailable = False
@@ -110,7 +114,9 @@ class X11Handle(Handle):
         return self._dpy.create_resource_object("window", wid)
 
     def _get_atom_value(self, win, atom_name: str):
-        atom = self._dpy.intern_atom(atom_name, True)
+        atom = self._dpy.get_atom(atom_name, True)
+        if not atom:
+            return None
         prop = win.get_full_property(atom, X.AnyPropertyType)
         if prop is None or prop.value is None or len(prop.value) == 0:
             return None
@@ -189,39 +195,73 @@ class X11Handle(Handle):
         return self._heuristic_offset(geo_height)
 
     # ------------------------------------------------------------------ 查找
+    def _find_game_window(self) -> tuple[int, int, float] | None:
+        """只接受唯一可见的游戏窗口。进程启动时间用于识别复用的 PID。"""
+        self._enum_windows_list.clear()
+        title = self._normalize_window_name(self._title)
+        executable = cfg.game_process_name.casefold()
+        match = None
+        for info in self._enum_windows():
+            name = info["title"].strip()
+            if name:
+                if not title or self._normalize_window_name(name) != title:
+                    continue
+            elif "limbus" not in info["cls"].casefold():
+                continue
+
+            win = self._window_obj(info["wid"])
+            try:
+                if win.get_attributes().map_state != X.IsViewable:
+                    continue
+                prop = win.get_full_property(self._dpy.get_atom("_NET_WM_PID"), Xatom.CARDINAL)
+                if not prop or prop.format != 32 or len(prop.value) != 1 or not prop.value[0]:
+                    continue
+                process = psutil.Process(int(prop.value[0]))
+                args = process.cmdline()
+                # Proton 启动器的参数也会出现游戏名，只核对进程自身的可执行文件。
+                if not args or not executable or PureWindowsPath(args[0]).name.casefold() != executable:
+                    continue
+                owner = (win.id, process.pid, process.create_time())
+            except (XError, psutil.Error, OSError):
+                continue
+            if match is not None:
+                log.warning("检测到多个游戏窗口，无法确定操作目标")
+                return None
+            match = owner
+        return match
+
+    def _lookup_game_window(self) -> tuple[int, int, float] | None:
+        try:
+            return self._find_game_window()
+        except (XError, ConnectionClosedError, OSError, RuntimeError) as e:
+            log.warning(f"X 连接异常: {e}")
+            if self._shm_buffer is not None:
+                try:
+                    self._shm_buffer.close()
+                except ConnectionClosedError:
+                    pass
+                self._shm_buffer = None
+            self._shm_unavailable = False
+            self._disp = None
+            return None
+
     @_serialized
     def init_handle(self, title: str = "LimbusCompany", class_name: str = "UnityWndClass") -> int:
-        """获取窗口句柄。Linux 下只接受精确的游戏标题或明确的游戏类名。"""
-        self._hwnd = 0
-        self._enum_windows_list.clear()
+        """重新查找并绑定游戏窗口。"""
+        self._title = title
+        binding = None
         try:
-            candidates = self._enum_windows()
+            binding = self._lookup_game_window()
         except Exception as e:
             log.error(f"枚举窗口时发生错误: {e}")
-            candidates = []
-
-        title_l = self._normalize_window_name(title)
-        # 游戏可能显示为 "LimbusCompany" 或 "Limbus Company"；只做格式归一化
-        # 后的精确匹配，不能使用 substring，否则 AALC 自己的标题也会命中。
-        for info in candidates:
-            if title_l and self._normalize_window_name(info["title"]) == title_l:
-                self._hwnd = info["wid"]
-                break
-
-        # 某些 Wine 窗口没有标题，只暴露包含 Limbus 的 WM_CLASS；仅在标题
-        # 为空时启用此兜底，避免匹配 AALC/浏览器标题中的 “Limbus Company”。
-        if self._hwnd == 0:
-            for info in candidates:
-                if not info["title"].strip() and "limbus" in info["cls"].casefold():
-                    self._hwnd = info["wid"]
-                    break
-
-        if self._hwnd:
-            info = next((c for c in candidates if c["wid"] == self._hwnd), None)
-            log.debug(
-                f"找到游戏窗口: wid={self._hwnd}, class={info['cls'] if info else '?'}, title={info['title'] if info else '?'}",
-                stacklevel=3,
-            )
+        if self._hwnd and binding != self._binding:
+            self._content_offset_cache.clear()
+        self._hwnd = 0
+        # 重绑失败时保留上次的归属记录，防止后续读取按冷启动自动接管新窗口。
+        if binding:
+            self._binding = binding
+            self._hwnd = binding[0]
+            log.debug(f"找到游戏窗口: wid={self._hwnd}, pid={binding[1]}", stacklevel=3)
         else:
             log.error("未能获取到游戏窗口", stacklevel=3)
             log.debug(f"枚举窗口列表: {self._enum_windows_list}", stacklevel=3)
@@ -257,11 +297,10 @@ class X11Handle(Handle):
                 seen.add(win.id)
                 pending.append((win, depth + 1))
                 try:
-                    cls = ""
-                    wm_class = win.get_wm_class()
-                    if wm_class:
-                        cls = f"{wm_class[0]}.{wm_class[1]}"
                     title = self._window_title(win)
+                    # 有标题时不走类名兜底，避免每次复核都额外查询所有窗口的类名。
+                    wm_class = None if title.strip() else win.get_wm_class()
+                    cls = ".".join(wm_class) if wm_class else ""
                     if not title and not cls:
                         continue
                 except XError:
@@ -292,32 +331,17 @@ class X11Handle(Handle):
     @_serialized
     def hwnd(self) -> int:
         """获取窗口句柄"""
-        if self._hwnd == 0:
-            if self._is_simulator_mode():
-                log.debug("模拟器模式下无法获取窗口句柄", stacklevel=3)
-            else:
-                self.init_handle()
-        else:
-            try:
-                self._window_obj(self._hwnd).get_attributes()
-            except (XError, RuntimeError) as e:
-                # RuntimeError：X 连接应答流错乱，需重建连接后重新查找窗口
-                log.warning(
-                    f"窗口句柄无效或 X 连接异常（{type(e).__name__}），重新获取, 当前句柄为 {self._hwnd}",
-                    stacklevel=3,
-                )
-                if self._shm_buffer is not None:
-                    try:
-                        self._shm_buffer.close()
-                    except ConnectionClosedError:
-                        pass  # The server already released the segment.
-                    self._shm_buffer = None
-                self._shm_unavailable = False
-                self._disp = None
-                self.init_handle()
-                if self._hwnd:
-                    log.info(f"重新获取窗口句柄成功, 新句柄为 {self._hwnd}", stacklevel=3)
-        return self._hwnd
+        if not self._hwnd:
+            # 仅冷启动允许自动查找。绑定失效时不能把旧操作转交给新窗口。
+            if self._binding is None and not self._is_simulator_mode():
+                self.init_handle(self._title)
+            return self._hwnd
+        if self._binding and self._lookup_game_window() == self._binding:
+            return self._hwnd
+        log.warning("游戏窗口归属已失效，停止使用旧句柄")
+        self._hwnd = 0
+        self._content_offset_cache.clear()
+        return 0
 
     @staticmethod
     def _is_simulator_mode() -> bool:
@@ -337,13 +361,7 @@ class X11Handle(Handle):
     @_serialized
     def pid(self) -> int:
         """游戏窗口所属进程 PID（用于结束游戏进程）"""
-        if self.hwnd == 0:
-            return 0
-        try:
-            value = self._get_atom_value(self._window_obj(), "_NET_WM_PID")
-            return int(value[0]) if value else 0
-        except Exception:
-            return 0
+        return self._binding[1] if self.hwnd and self._binding else 0
 
     @property
     @_serialized
@@ -557,23 +575,29 @@ class X11Handle(Handle):
         try:
             self.setForeground()
             time.sleep(0.2)
+            if not self.hwnd:
+                return False
             if is_wayland_session():
                 from module.automation.input_handlers.wayland_portal import portal_input
 
                 portal_input.hotkey("alt", "enter")
                 return True
-            alt_kc = self._dpy.keysym_to_keycode(XK.string_to_keysym("Alt_L"))
-            enter_kc = self._dpy.keysym_to_keycode(XK.string_to_keysym("Return"))
-            xtest.fake_input(self._dpy, X.KeyPress, alt_kc)
-            self._dpy.flush()
-            time.sleep(0.05)
-            xtest.fake_input(self._dpy, X.KeyPress, enter_kc)
-            self._dpy.flush()
-            time.sleep(0.05)
-            xtest.fake_input(self._dpy, X.KeyRelease, enter_kc)
-            self._dpy.flush()
-            xtest.fake_input(self._dpy, X.KeyRelease, alt_kc)
-            self._dpy.flush()
+            dpy = self._dpy  # 按键释放也必须使用原连接。
+            alt_kc = dpy.keysym_to_keycode(XK.string_to_keysym("Alt_L"))
+            enter_kc = dpy.keysym_to_keycode(XK.string_to_keysym("Return"))
+            xtest.fake_input(dpy, X.KeyPress, alt_kc)
+            try:
+                dpy.flush()
+                time.sleep(0.05)
+                if not self.hwnd:
+                    return False
+                xtest.fake_input(dpy, X.KeyPress, enter_kc)
+                dpy.flush()
+                time.sleep(0.05)
+                xtest.fake_input(dpy, X.KeyRelease, enter_kc)
+            finally:
+                xtest.fake_input(dpy, X.KeyRelease, alt_kc)
+                dpy.flush()
             return True
         except Exception as e:
             log.error(f"切换全屏模式失败: {e}")
@@ -706,6 +730,8 @@ class X11Handle(Handle):
                 return None
             mode = "BGRX" if geo.depth in (24, 32) else "BGR;16"
             pixels = self._window_pixels(win, geo.width, geo.height)
+            if not self.hwnd:
+                return None
             stride = len(pixels) // geo.height
             full = Image.frombytes("RGB", (geo.width, geo.height), pixels, "raw", mode, stride)
             # 跳过 Wine 自绘标题栏，保证截图与 1080p 模板对齐

@@ -42,7 +42,7 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
             self.backend.prepare(screen.handle.input_monitors())
             screen.handle.setForeground()
         else:
-            self.backend
+            _ = self.backend  # 在任务开始时检查 X11 后端是否可用
 
     @staticmethod
     def _window_is_ready() -> bool:
@@ -84,6 +84,8 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         log.debug(f"点击位置:({x},{y})", stacklevel=2)
         x, y = self.pos_offset(x, y)
         for _ in range(times):
+            if not self._window_is_ready():
+                return False
             self.backend.click(x, y)
         if previous is not None:
             self.mouse_move(previous)
@@ -97,9 +99,13 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         previous = self.get_mouse_position() if move_back else None
         backend = self.backend
         backend.moveTo(*plan[0][0])
+        if not self._window_is_ready():
+            return
         try:
             backend.mouseDown()
             for point, duration in plan[1:]:
+                if not self._window_is_ready():
+                    return
                 backend.moveTo(*point, duration=duration)
             if settle_duration:
                 time.sleep(settle_duration)
@@ -148,6 +154,8 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
 
     def mouse_move(self, coordinate=(1, 1)) -> None:
         """移动到屏幕绝对坐标。"""
+        if not self._window_is_ready():
+            return
         self.backend.moveTo(int(coordinate[0]), int(coordinate[1]))
         self.wait_pause()
 
@@ -167,6 +175,8 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         try:
             pyperclip.copy(text)
         except Exception:
-            self.backend.typewrite(text)
+            if self._window_is_ready():
+                self.backend.typewrite(text)
             return
-        self.backend.hotkey("ctrl", "v")
+        if self._window_is_ready():
+            self.backend.hotkey("ctrl", "v")

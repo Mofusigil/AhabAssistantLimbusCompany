@@ -48,7 +48,7 @@ def test_capture_and_input_share_client_origin(monkeypatch, use_shm):
     handle = X11Handle()
     win = Mock()
     win.get_geometry.return_value = Mock(width=2, height=15, depth=24)
-    handle._hwnd = 1
+    monkeypatch.setattr(X11Handle, "hwnd", property(lambda self: 1))
     handle._content_offset_cache[(2, 15)] = 13
     monkeypatch.setattr(handle, "_window_obj", lambda *args: win)
     monkeypatch.setattr(handle, "_root_position", lambda window: (40, 13))
