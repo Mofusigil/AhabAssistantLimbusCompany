@@ -91,6 +91,8 @@ class ScreenShot:
                 log.debug("Linux 游戏窗口尚未绘制有效画面，等待下一帧")
                 return None
             except Exception as e:
+                if not ScreenShot._linux_window_is_ready():
+                    return None
                 if is_wayland_session():
                     # XWayland 根窗口不能代表 Wayland 桌面，禁止使用该回退画面。
                     log.debug(f"XWayland 游戏窗口截图失败，请保持游戏窗口可见: {e}")
@@ -98,16 +100,18 @@ class ScreenShot:
                 log.debug(f"X11窗口截图失败，尝试全屏捕获，错误信息：{e}")
             try:
                 image = ScreenShot.take_screenshot_mss(gray)
-                if ScreenShot._linux_frame_is_usable(image):
+                if ScreenShot._linux_frame_is_usable(image) and ScreenShot._linux_window_is_ready():
                     return image
                 log.debug("Linux 全屏截图为空，等待游戏画面就绪")
                 return None
             except Exception as e:
+                if not ScreenShot._linux_window_is_ready():
+                    return None
                 msg = f"mss全屏截图失败，尝试使用pyautogui截图，错误信息：{e}"
                 log.debug(msg)
                 try:
                     image = ScreenShot.take_screenshot_pyautogui(gray)
-                    if ScreenShot._linux_frame_is_usable(image):
+                    if ScreenShot._linux_frame_is_usable(image) and ScreenShot._linux_window_is_ready():
                         return image
                     log.debug("Linux pyautogui截图为空，等待游戏画面就绪")
                     return None
